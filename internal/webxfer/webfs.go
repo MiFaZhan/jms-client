@@ -97,6 +97,18 @@ type message struct {
 	Err         string `json:"err,omitempty"`
 }
 
+// waiter is one in-flight command: frames arrive on ch, and done closes when
+// the caller stops listening. ch is never closed by the sender, so a frame
+// already in flight cannot panic the read pump.
+type waiter struct {
+	ch   chan *message
+	done chan struct{}
+	once sync.Once
+}
+
+// stop releases the waiter exactly once.
+func (w *waiter) stop() { w.once.Do(func() { close(w.done) }) }
+
 // request is the JSON payload of the data field.
 type request struct {
 	Path   string `json:"path"`
@@ -120,7 +132,7 @@ type Client struct {
 	writeMu sync.Mutex // serialises writes to conn
 
 	mu      sync.Mutex
-	pending map[string]chan *message
+	pending map[string]*waiter
 	ready   chan *message // first CONNECT or ERROR frame
 	closed  bool
 
@@ -168,7 +180,7 @@ func Dial(ctx context.Context, sess *auth.Session, asset assets.Info) (*Client, 
 
 	c := &Client{
 		conn:    conn,
-		pending: make(map[string]chan *message),
+		pending: make(map[string]*waiter),
 		ready:   make(chan *message, 1),
 		done:    make(chan struct{}),
 	}
@@ -303,20 +315,32 @@ func (c *Client) Download(ctx context.Context, remote, local string) (int64, err
 	}
 
 	id := c.freshID()
-	frames, err := c.call(ctx, id, cmdDownload, request{Path: remote}, nil)
+	w, err := c.call(ctx, id, cmdDownload, request{Path: remote}, nil)
 	if err != nil {
 		return 0, err
 	}
+	// Every return path drops the waiter, so the read pump never writes to a
+	// channel nobody reads after a failed or cancelled download.
+	defer c.drop(id)
 
 	f, err := os.OpenFile(local, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		c.drop(id)
 		return 0, fmt.Errorf("webxfer: open %s: %w", local, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	var received int64
-	for msg := range frames {
+	for {
+		var msg *message
+		select {
+		case msg = <-w.ch:
+		case <-w.done:
+			return received, errors.New("webxfer: download cancelled")
+		case <-c.done:
+			return received, errors.New("webxfer: connection closed during download")
+		case <-ctx.Done():
+			return received, ctx.Err()
+		}
 		if msg.Err != "" {
 			return received, fmt.Errorf("webxfer: download %s: %s", remote, msg.Err)
 		}
@@ -338,7 +362,6 @@ func (c *Client) Download(ctx context.Context, remote, local string) (int64, err
 				ErrProtocol, msg.Type, remote)
 		}
 	}
-	return received, fmt.Errorf("%w: download %s ended without a terminating frame", ErrProtocol, remote)
 }
 
 // Close tears the WebSocket down. It is safe to call more than once and
@@ -358,10 +381,10 @@ func (c *Client) teardown() {
 	}
 	c.closed = true
 	waiters := c.pending
-	c.pending = make(map[string]chan *message)
+	c.pending = make(map[string]*waiter)
 	c.mu.Unlock()
-	for _, ch := range waiters {
-		close(ch)
+	for _, w := range waiters {
+		w.stop()
 	}
 	c.doneOnce.Do(func() {
 		_ = c.conn.Close()
@@ -381,52 +404,69 @@ func (c *Client) freshID() string {
 	return strconv.FormatInt(c.nextID, 10)
 }
 
-// call sends one command and returns the channel every response frame for
-// its id will arrive on. The channel closes when the connection dies; the
-// caller drops it with drop once finished.
-func (c *Client) call(ctx context.Context, id, cmd string, req request, raw []byte) (<-chan *message, error) {
+// call sends one command and returns the waiter every response frame for
+// its id will arrive on. The waiter is released with drop once the caller
+// is finished; a duplicate id is refused rather than silently replacing the
+// in-flight command.
+func (c *Client) call(ctx context.Context, id, cmd string, req request, raw []byte) (*waiter, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("webxfer: marshal request: %w", err)
 	}
-	ch := make(chan *message, 8)
+	w := &waiter{ch: make(chan *message, 8), done: make(chan struct{})}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, errors.New("webxfer: connection is closed")
 	}
-	c.pending[id] = ch
+	if _, busy := c.pending[id]; busy {
+		// KoKo keys one server-side file handle per chunk id, so two
+		// commands sharing an id would silently steal each other's frames.
+		c.mu.Unlock()
+		return nil, fmt.Errorf("webxfer: id %s already has a command in flight", id)
+	}
+	c.pending[id] = w
 	c.mu.Unlock()
 
 	if err := c.send(ctx, message{ID: id, Type: typeSFTPData, Cmd: cmd, Data: string(payload), Raw: raw}); err != nil {
 		c.drop(id)
 		return nil, err
 	}
-	return ch, nil
+	return w, nil
 }
 
 // drop removes a pending waiter, closing its channel.
 func (c *Client) drop(id string) {
 	c.mu.Lock()
-	ch, ok := c.pending[id]
+	w, ok := c.pending[id]
 	if ok {
 		delete(c.pending, id)
 	}
 	c.mu.Unlock()
 	if ok {
-		close(ch)
+		w.stop()
 	}
 }
 
 // roundTripAck sends one command and waits for its single SFTP_DATA
 // acknowledgement, failing on any error field.
 func (c *Client) roundTripAck(ctx context.Context, id, cmd string, req request, raw []byte) error {
-	frames, err := c.call(ctx, id, cmd, req, raw)
+	w, err := c.call(ctx, id, cmd, req, raw)
 	if err != nil {
 		return err
 	}
 	defer c.drop(id)
-	for msg := range frames {
+	for {
+		var msg *message
+		select {
+		case msg = <-w.ch:
+		case <-w.done:
+			return errors.New("webxfer: request cancelled")
+		case <-c.done:
+			return errors.New("webxfer: connection closed")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		if msg.Err != "" {
 			return fmt.Errorf("webxfer: %s %s: %s", cmd, req.Path, msg.Err)
 		}
@@ -438,7 +478,6 @@ func (c *Client) roundTripAck(ctx context.Context, id, cmd string, req request, 
 		}
 		return fmt.Errorf("%w: frame type %q while awaiting %s ack", ErrProtocol, msg.Type, cmd)
 	}
-	return fmt.Errorf("%w: %s ack never arrived", ErrProtocol, cmd)
 }
 
 // send writes one JSON text frame.
@@ -498,14 +537,15 @@ func (c *Client) readPump() {
 			continue
 		}
 		c.mu.Lock()
-		ch, ok := c.pending[msg.ID]
+		w, ok := c.pending[msg.ID]
 		c.mu.Unlock()
 		if !ok {
 			// A late frame for a finished request; nothing waits for it.
 			continue
 		}
 		select {
-		case ch <- &msg:
+		case w.ch <- &msg:
+		case <-w.done:
 		case <-c.done:
 			return
 		}
