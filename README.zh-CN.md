@@ -222,7 +222,7 @@ username = "alice"
 
 ## 开发
 
-构建、测试与格式化：`go build ./... && go test ./... && go vet ./... && gofmt -l .`，其中 `gofmt` 必须没有输出。测试全部基于本地假服务运行，不需要真实堡垒机，因此全新克隆的仓库测试是绿的。发布通过 GoReleaser 完成，`scripts/release.sh` 会更新 MCPB manifest 并发布 Scoop 清单位。
+构建、测试与格式化：`go build ./... && go test ./... && go vet ./... && gofmt -l .`，其中 `gofmt` 必须没有输出。测试全部基于本地假服务运行，不需要真实堡垒机，因此全新克隆的仓库测试是绿的。发布通过 GoReleaser 完成，`scripts/release.sh` 会更新 MCPB manifest 并发布 Scoop 清单位。合入 `main` 即自动发版：版本号由距上一个 tag 的提交推导（`feat` → minor，`fix`/`perf` → patch，`docs`/`chore`/`ci` → 不发版），因此提交信息要遵守 conventional commits。
 
 ## 许可
 
