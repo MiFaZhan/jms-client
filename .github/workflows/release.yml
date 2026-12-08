@@ -1,20 +1,39 @@
 name: release
 
-# A release is cut from main, so it runs when main moves.
+# A release is cut from main, automatically.
 #
-# The alternative — triggering on a tag push — cannot work: the version is
-# stamped into mcpb/manifest.json and mcpb/server.json *before* the tag is
-# created, because a tag is immutable. That stamping has to be committed to
-# main first, which means the tag is always created after the commit that a
-# tag trigger would have fired on. Dispatching from main keeps the two in
-# order.
+# Merging to main publishes, so a merged PR cannot sit on main unreleased —
+# which is exactly what happened between v0.2.4 (2026-11-10) and v0.2.5: the
+# web-channel file transfer merged on 2026-11-19 and shipped three weeks later
+# only because someone noticed. The version is derived from the commits since
+# the last tag (scripts/next-version.sh, conventional commits), not from anyone
+# remembering to dispatch.
+#
+# This is safe against re-release because
+#
+#   * a range with no feat:/fix:/perf:/BREAKING commit publishes nothing, so a
+#     docs or chore merge only runs the tests;
+#   * release.sh's own `release:` stamp commits are ignored by the same rule;
+#   * the stamp commit and the tag are pushed with GITHUB_TOKEN, and GitHub
+#     does not start workflows from those pushes;
+#   * and concurrency below keeps a queued run from computing the version while
+#     a release is still mid-flight.
+#
+# Triggering on a tag push still cannot work: the version is stamped into
+# mcpb/manifest.json and mcpb/server.json *before* the tag is created, because a
+# tag is immutable, so the tag is always created after the commit that a tag
+# trigger would have fired on. The version therefore has to be decided from
+# main, which is what this does.
+#
+# A dispatch still overrides everything: pass a tag to release that exact
+# version, or leave it empty to release whatever main has pending.
 on:
   push:
     branches: [main]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (for example v0.1.4). Empty runs the tests only."
+        description: "Tag to release (for example v0.1.4). Empty derives it from the commits since the last tag."
         required: false
         type: string
       dry_run:
@@ -42,10 +61,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # A push to main runs only the test suite. Publishing stays explicit: a
-  # release publishes to six channels and cannot be undone, so it should not be
-  # a side effect of merging. dispatch_release reports whether the publish job
-  # should run.
+  # Every push to main runs the test suite and then decides whether the commits
+  # it brought warrant a release.
   tests:
     runs-on: ubuntu-latest
     outputs:
@@ -54,7 +71,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # scripts/next-version.sh reads the tags and the commits behind them.
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-go@v5
         with:
@@ -69,22 +88,37 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # The version derivation decides what ships, so a wrong answer here is a
+      # published release nobody can retract. It is cheaper than the Go suite.
+      - name: Test the release versioning
+        run: bash scripts/test-next-version.sh
+
+      # The version is derived from the commits. `inputs.tag` only overrides it,
+      # for when someone wants to pin a number the commits did not imply.
       - name: Decide whether to publish
         id: decide
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          tag='${{ inputs.tag }}'
-          if [ '${{ github.event_name }}' != 'workflow_dispatch' ] || [ -z "$tag" ]; then
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "No tag given: this run only verifies. Dispatch with a tag to release."
+          tag="$REQUESTED_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(bash scripts/next-version.sh)
+            if [ -z "$tag" ]; then
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              echo "No feat/fix/perf/breaking commit since the last tag: tests only, nothing to release."
+              exit 0
+            fi
+            echo "Derived $tag from the commits since the last tag."
           else
             case $tag in
               v*) ;;
               *) echo "::error::the tag must start with 'v' (got $tag)"; exit 1 ;;
             esac
-            echo "publish=true"  >> "$GITHUB_OUTPUT"
-            echo "tag=$tag"       >> "$GITHUB_OUTPUT"
+            echo "Releasing the requested tag $tag."
           fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag"      >> "$GITHUB_OUTPUT"
 
   release:
     needs: tests

@@ -222,7 +222,7 @@ username = "alice"
 
 ## Development
 
-Build, test and format with `go build ./... && go test ./... && go vet ./... && gofmt -l .` — `gofmt` must print nothing. The test suite runs against local fakes and needs no JumpServer, so a fresh clone is green. Releases are cut with GoReleaser; `scripts/release.sh` stamps the MCPB manifest and publishes the Scoop manifest.
+Build, test and format with `go build ./... && go test ./... && go vet ./... && gofmt -l .` — `gofmt` must print nothing. The test suite runs against local fakes and needs no JumpServer, so a fresh clone is green. Releases are cut with GoReleaser; `scripts/release.sh` stamps the MCPB manifest and publishes the Scoop manifest. Merging to `main` publishes automatically: the version is derived from the commits since the last tag (`feat` → minor, `fix`/`perf` → patch, `docs`/`chore`/`ci` → no release), so write conventional commit messages.
 
 ## License
 
