@@ -28,6 +28,10 @@ const (
 // ErrNotFound is returned when no asset matches a name.
 var ErrNotFound = errors.New("asset not found")
 
+// ErrAmbiguous is returned when the query string matches several assets and
+// no exact name or address decides between them.
+var ErrAmbiguous = errors.New("asset is ambiguous")
+
 // Asset is one row of an asset listing.
 type Asset struct {
 	ID       string `json:"id"`
@@ -110,21 +114,40 @@ func Search(ctx context.Context, c *api.Client, keyword string) ([]Asset, error)
 	return out, nil
 }
 
-// Resolve searches an asset by name and resolves its connection
-// parameters. An exact name match wins; otherwise the first decodable
-// search result is used.
+// Resolve looks up an asset and resolves its connection parameters.
+//
+// query may be an asset name or a host address. The results are ranked, and
+// the first rank with exactly one member wins:
+//
+//  1. the asset whose name equals query exactly;
+//  2. the asset whose address equals query exactly;
+//  3. if the search returned exactly one asset, that one;
+//  4. otherwise the result is ambiguous and ErrAmbiguous is returned.
+//
+// Rank 2 exists because JumpServer's `search` is full-text: it matches the
+// comment too. A decommissioned host whose comment mentions the new address
+// ("new production: 8.137.38.168") therefore comes back for an address query,
+// and older releases connected to it because they fell back to the first row.
+// An address query must be decided by the address field, never by rank.
+//
+// Rank 3 keeps prefix queries working: a single fuzzy hit is what the user
+// meant. Several fuzzy hits are refused instead of silently picking one,
+// because connecting to the wrong host looks like an outage.
 //
 // account and protocol override the automatic selection when non-empty.
 //
-// Errors: ErrNotFound (wrapped) when the search yields no usable asset.
-func Resolve(ctx context.Context, c *api.Client, name, account, protocol string) (Info, error) {
-	items, err := c.GetAll(ctx, PathSelfAssets, map[string][]string{"search": {name}})
+// Errors: ErrNotFound (wrapped) when the search yields no usable asset;
+// ErrAmbiguous (wrapped) when the ranking above leaves several candidates.
+// The ambiguous error lists every candidate as name(address) and suggests the
+// exact name.
+func Resolve(ctx context.Context, c *api.Client, query, account, protocol string) (Info, error) {
+	items, err := c.GetAll(ctx, PathSelfAssets, map[string][]string{"search": {query}})
 	if err != nil {
 		return Info{}, err
 	}
 
 	// Decode every row first: a malformed row is skipped rather than
-	// fatal, and the "first result" fallback must skip past it too.
+	// fatal, and the ranking in pick must not count it as a candidate.
 	decoded := make([]rawAsset, 0, len(items))
 	for _, raw := range items {
 		var candidate rawAsset
@@ -134,15 +157,12 @@ func Resolve(ctx context.Context, c *api.Client, name, account, protocol string)
 		decoded = append(decoded, candidate)
 	}
 	if len(decoded) == 0 {
-		return Info{}, fmt.Errorf("%w: no asset matches %q", ErrNotFound, name)
+		return Info{}, fmt.Errorf("%w: no asset matches %q", ErrNotFound, query)
 	}
 
-	target := decoded[0]
-	for _, candidate := range decoded {
-		if candidate.Name == name {
-			target = candidate
-			break
-		}
+	target, err := pick(query, decoded)
+	if err != nil {
+		return Info{}, err
 	}
 
 	detail, err := fetchAssetDetail(ctx, c, target.ID)
@@ -161,7 +181,7 @@ func Resolve(ctx context.Context, c *api.Client, name, account, protocol string)
 
 	return Info{
 		ID:       target.ID,
-		Name:     firstNonEmpty(target.Name, name),
+		Name:     firstNonEmpty(target.Name, query),
 		Address:  target.Address,
 		Account:  selAccount,
 		Protocol: selProtocol,
@@ -169,6 +189,55 @@ func Resolve(ctx context.Context, c *api.Client, name, account, protocol string)
 		Type:     labelName(target.Type),
 		OrgID:    target.OrgID,
 	}, nil
+}
+
+// pick applies the ranking documented on Resolve and returns the single
+// winning asset, or an ErrAmbiguous describing every candidate.
+func pick(query string, decoded []rawAsset) (rawAsset, error) {
+	// 1. An exact name is the strongest signal: it is what the asset page
+	//    shows and what `jms ls` prints.
+	for _, candidate := range decoded {
+		if candidate.Name == query {
+			return candidate, nil
+		}
+	}
+
+	// 2. An exact address. This rank is the fix for a real mis-connect: the
+	//    search is full-text and matches comments, so a retired host whose
+	//    comment mentions the address can outrank the host that owns it.
+	addressMatches := make([]rawAsset, 0, 1)
+	for _, candidate := range decoded {
+		if candidate.Address == query {
+			addressMatches = append(addressMatches, candidate)
+		}
+	}
+	if len(addressMatches) == 1 {
+		return addressMatches[0], nil
+	}
+	if len(addressMatches) > 1 {
+		return rawAsset{}, ambiguousError(query, addressMatches)
+	}
+
+	// 3. A single fuzzy hit is unambiguous by construction: a name prefix, or
+	//    an address fragment, that only one asset answers to.
+	if len(decoded) == 1 {
+		return decoded[0], nil
+	}
+
+	// 4. Anything else is a guess. Refuse it: connecting to the wrong host
+	//    reads as an outage, and the candidates name the fix.
+	return rawAsset{}, ambiguousError(query, decoded)
+}
+
+// ambiguousError renders the candidates as name(address) so the message can be
+// acted on without another listing call.
+func ambiguousError(query string, candidates []rawAsset) error {
+	described := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		described = append(described, fmt.Sprintf("%s(%s)", candidate.Name, candidate.Address))
+	}
+	return fmt.Errorf("%w: %q matches %s; use the exact asset name",
+		ErrAmbiguous, query, strings.Join(described, ", "))
 }
 
 // assetDetail is the asset detail payload with the permed account and

@@ -318,7 +318,9 @@ func TestResolveExactMatchOnLaterPage(t *testing.T) {
 	}
 }
 
-func TestResolveFallsBackToFirstResult(t *testing.T) {
+// TestResolveFallsBackToSingleResult keeps prefix queries working: one fuzzy
+// hit is unambiguous, so it is used.
+func TestResolveFallsBackToSingleResult(t *testing.T) {
 	results := []map[string]any{
 		{"id": "2", "name": "db_server", "address": "10.0.0.2"},
 	}
@@ -329,10 +331,72 @@ func TestResolveFallsBackToFirstResult(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 	if info.ID != "2" {
-		t.Fatalf("Resolve picked id %q, want the first result 2", info.ID)
+		t.Fatalf("Resolve picked id %q, want the only result 2", info.ID)
 	}
 	if info.Name != "db_server" {
 		t.Fatalf("Name = %q, want db_server", info.Name)
+	}
+}
+
+// TestResolvePrefersAddressMatchOverEarlierResult is the regression for the
+// mis-connect that motivated the ranking: JumpServer's search is full-text and
+// matches comments, so a retired host whose comment mentions the new address
+// comes back first for an address query. The address field must decide.
+func TestResolvePrefersAddressMatchOverEarlierResult(t *testing.T) {
+	results := []map[string]any{
+		// Ranked first by the server because its comment says
+		// "new production see 8.137.38.168". Never the target.
+		{"id": "1", "name": "legacy-iotlcm", "address": "106.14.80.28"},
+		{"id": "2", "name": "prod-iotlcm", "address": "8.137.38.168"},
+	}
+	client := resolveClient(t, results, map[string]map[string]any{"2": detailJSON()})
+
+	info, err := Resolve(context.Background(), client, "8.137.38.168", "", "")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if info.ID != "2" || info.Address != "8.137.38.168" {
+		t.Fatalf("Resolve = %+v, want the address match 2, not the comment hit 1", info)
+	}
+}
+
+// TestResolvePrefersNameMatchOverAddressMatch pins the order of the first two
+// ranks: an exact name wins even when another asset's address equals the query.
+func TestResolvePrefersNameMatchOverAddressMatch(t *testing.T) {
+	results := []map[string]any{
+		{"id": "1", "name": "web-09", "address": "web-01"},
+		{"id": "2", "name": "web-01", "address": "10.0.0.5"},
+	}
+	client := resolveClient(t, results, map[string]map[string]any{"2": detailJSON()})
+
+	info, err := Resolve(context.Background(), client, "web-01", "", "")
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if info.ID != "2" {
+		t.Fatalf("Resolve picked id %q, want the exact name match 2", info.ID)
+	}
+}
+
+// TestResolveRefusesAmbiguousQuery: several fuzzy hits and no exact name or
+// address must be an error naming every candidate, never a silent pick.
+func TestResolveRefusesAmbiguousQuery(t *testing.T) {
+	results := []map[string]any{
+		{"id": "1", "name": "db-primary", "address": "10.0.0.1"},
+		{"id": "2", "name": "db-replica", "address": "10.0.0.2"},
+	}
+	client := resolveClient(t, results, map[string]map[string]any{
+		"1": detailJSON(),
+		"2": detailJSON(),
+	})
+
+	_, err := Resolve(context.Background(), client, "db", "", "")
+	if !errors.Is(err, ErrAmbiguous) {
+		t.Fatalf("Resolve error = %v, want ErrAmbiguous", err)
+	}
+	want := `asset is ambiguous: "db" matches db-primary(10.0.0.1), db-replica(10.0.0.2); use the exact asset name`
+	if err.Error() != want {
+		t.Fatalf("error =\n  %s\nwant\n  %s", err.Error(), want)
 	}
 }
 

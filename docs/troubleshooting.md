@@ -180,6 +180,38 @@ Not a client failure. The remote command ran and returned a non-zero status; the
 
 The same condition reported as an error instead of a diagnostic. It appears when the command is run through `jms ssh-pipe`.
 
+## A target resolves to the wrong host
+
+### An address connects to a different machine, or times out on a host you retired
+
+Symptom: `jms login 8.137.38.168` reports `Connecting to old-host@106.14.80.28` and then `i/o timeout`, while `jms exec <the right asset name>` works.
+
+The query is sent to JumpServer as a **full-text** `search`, which matches the asset name, its address **and its comment**. A retired host whose comment says "new production is 8.137.38.168" therefore comes back for that address, and releases before v0.2.6 then took the first row.
+
+The target is resolved in this order, and the first rank with a single member wins:
+
+| Rank | Match | Example |
+|---|---|---|
+| 1 | Exact **name** | `jms exec web-01 'uptime'` |
+| 2 | Exact **address** | `jms exec 8.137.38.168 'hostname'` |
+| 3 | The search returned **exactly one** asset (a prefix, or an address fragment) | `jms exec db 'hostname'` |
+| 4 | Anything else → refused as ambiguous | see below |
+
+An address query is therefore decided by the address field, never by result order. Several fuzzy hits with no exact name or address are an error, not a guess:
+
+```
+asset is ambiguous: "8.137.38.168" matches 主机-云则外网IOTLCM(106.14.80.28), 主机-云则线上外网综合业务支撑(8.137.38.168); use the exact asset name
+```
+
+Fix: use the full asset name, or find it first.
+
+```sh
+jms ls -q 8.137.38.168     # name, address and id of every asset that mentions it
+jms exec '主机-云则线上外网综合业务支撑' 'hostname'
+```
+
+A retired asset keeps answering address queries until its comment or its grant is changed on the server; the client cannot tell a live host from a decommissioned one that still exists.
+
 ## Slow connections
 
 Use `--timing` to attribute the delay. It works on `jms exec` and `jms login` and prints one line per stage to stderr:
