@@ -7,11 +7,11 @@
     "url": "https://github.com/MiFaZhan/jms-client",
     "source": "github"
   },
-  "version": "0.2.5",
+  "version": "0.2.6",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/MiFaZhan/jms-client/releases/download/v0.2.5/jms-client.mcpb",
+      "identifier": "https://github.com/MiFaZhan/jms-client/releases/download/v0.2.6/jms-client.mcpb",
       "fileSha256": "8c5924e4df69f80a8acb2a252a61bc65e5640751bfe707f243af4cb4125ce656",
       "transport": {
         "type": "stdio"
