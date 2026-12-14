@@ -12,7 +12,7 @@
     {
       "registryType": "mcpb",
       "identifier": "https://github.com/MiFaZhan/jms-client/releases/download/v0.2.6/jms-client.mcpb",
-      "fileSha256": "8c5924e4df69f80a8acb2a252a61bc65e5640751bfe707f243af4cb4125ce656",
+      "fileSha256": "c0e2a39203128a31862f75f95811021a6599c20459bde39052fa8515c77ff85b",
       "transport": {
         "type": "stdio"
       }
