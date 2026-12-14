@@ -42,6 +42,8 @@ $ jms exec web-01@bastion "uptime"
 $ jms exec web-01 "uptime"                 # 默认服务器上的 web-01
 ```
 
+资产部分可以写**名称**，也可以写**地址**。匹配顺序是：**名称完全相等** > **地址完全相等** > **服务端搜索只返回唯一一条**；第一个「只有一个候选」的层级胜出。其余情况一律报歧义错误（`asset is ambiguous: "…" matches name(address), …; use the exact asset name`），不会猜——JumpServer 的搜索是全文的，备注也会被匹配。参见[故障排查](troubleshooting.zh-CN.md#目标解析到了错误的机器)。
+
 ## 全局参数与配置文件优先级
 
 `--config` 是唯一的全局参数。它是 persistent 类型，因此放在子命令名前后都可以。

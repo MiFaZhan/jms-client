@@ -42,6 +42,8 @@ $ jms exec web-01@bastion "uptime"
 $ jms exec web-01 "uptime"                 # web-01 on the default server
 ```
 
+The asset part is a **name or an address**. It is matched in this order, and the first rank that has exactly one candidate wins: **exact name** > **exact address** > **the only result** the server search returned. Anything else is refused as ambiguous (`asset is ambiguous: "…" matches name(address), …; use the exact asset name`) rather than guessed, because JumpServer's search is full-text and also matches comments. See [Troubleshooting](troubleshooting.md#a-target-resolves-to-the-wrong-host).
+
 ## Global flags and configuration precedence
 
 `--config` is the only global flag. It is persistent, so it is accepted before or after the subcommand name.
